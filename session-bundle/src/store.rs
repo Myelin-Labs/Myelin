@@ -688,7 +688,7 @@ impl SessionStore for BundleStore {
     fn compare_and_set_consensus_wal(&self, _: Option<u64>, _: &ConsensusWal) -> std::result::Result<(), StoreError> {
         readonly()
     }
-    fn pending_outbox(&self, _: Hash32, _: usize) -> std::result::Result<Vec<PendingDelivery>, StoreError> {
+    fn pending_outbox_page(&self, _: Hash32, _: Option<OutboxCursor>, _: usize) -> std::result::Result<OutboxPage, StoreError> {
         readonly()
     }
     fn acknowledge_outbox(&self, _: Hash32, _: Hash32) -> std::result::Result<(), StoreError> {

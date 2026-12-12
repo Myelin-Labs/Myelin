@@ -191,12 +191,46 @@ of that root without application rules. A nonzero hash is not evidence that two
 ownership models agree. The required binding makes this responsibility explicit;
 it does not turn the existing fixed-participant ledger into an open DEX ledger.
 
+## Evidence delivery
+
+`EvidenceRuntime::advance_pending(session_id, limit)` returns an `EvidenceBatch`.
+Check both `advances` and `failures`. The `scanned` count includes unregistered
+topics, which stay in the queue. A zero limit leaves the scan position unchanged.
+An empty list of advances alone says nothing about the remaining queue.
+
+The worker keeps a cursor per session in memory. Each pass fixes an upper block
+height and reads pending messages in height and message ID order. A failed
+adapter or unregistered topic consumes one slot. The next call seeks past the
+last scanned key, even if another worker has removed its payload. The worker
+wraps at the end of the pass, so a growing queue still gives earlier failures
+another turn. Each message can advance at most one stage per call. A restart
+discards the scan position and resumes from durable receipts.
+
+The descriptor fixed at registration includes every stage and verifier.
+Collection and local verification must succeed before the receipt CAS can
+append one stage to the exact durable prefix. Adapter errors and unresolved
+revision conflicts appear against the message ID and topic. A competing
+terminal write can be reported only after validating the stored winner.
+Configuration drift, corrupt records and backend failures stop the scan.
+Earlier successful writes remain durable. Adapters must bound their own
+external calls and tolerate repeated collection after a lost response.
+
+RocksDB scans at most the requested count or 1,024 entries per page. The
+normal page budget is 16 MiB of encoded messages. A single larger message
+can occupy a page within its record limit. The delivery index binds the
+session and message ID to a height and acknowledgement state with a checksum.
+An ACK atomically deletes the pending payload and marks the index delivered.
+A repeated ACK for that identity succeeds after restart. Unknown IDs and
+inconsistent entries fail. An existing receipt chain must be complete before
+ACK. The delivery marker alone grants no evidence stage or external claim.
+
 ## Current formats
 
-Only MREC 14, block 6 and RocksDB schema 16 are supported. Earlier records and
-stores are rejected; there is no schema-marker upgrade or historical decoder.
-Schema 13 atomically indexes each retained archival checkpoint by height and
-block hash. Lookup seeks one index entry and verifies its referenced block,
+Only MREC 14, block 6 and RocksDB schema 17 are supported. Open new sessions in
+a fresh data directory. Retain existing stores, exports and their original
+executables for historical verification. The runtime rejects earlier formats
+and provides no in-place upgrade. The store atomically indexes each retained
+archival checkpoint by height and block hash. Lookup seeks one index entry and verifies its referenced block,
 instead of scanning and decoding intervening history. Bundle imports reconstruct
 the same checkpoint-height index from their content-checked block inventory.
 Application-authorized successor conversion remains a current protocol operation,

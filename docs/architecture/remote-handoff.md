@@ -210,7 +210,7 @@ record cannot contain another retirement, issuance or continuation. No foreign
 target service is gone. Bundle v3 retains this witness and the target's full
 execution/consensus artifact dependencies under a separate external anchor.
 
-The current persistence formats are MREC 14, block 6, RocksDB schema 16 and
+The current persistence formats are MREC 14, block 6, RocksDB schema 17 and
 fencing metadata 2. The reference transfer uses state codec 2 and command schema
 4. Only these current shapes are accepted; no compatibility readers or store
 migration are provided. These breaking formats are deliberate.

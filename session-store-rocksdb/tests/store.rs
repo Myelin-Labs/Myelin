@@ -189,7 +189,7 @@ fn store_rejects_unversioned_data_and_unknown_schema() {
 
     let unknown_path = directory.path().join("unknown-version");
     let db: OptimisticTransactionDB = OptimisticTransactionDB::open(&options, &unknown_path).unwrap();
-    db.put(b"\0myelin-session-store-schema", b"14").unwrap();
+    db.put(b"\0myelin-session-store-schema", b"16").unwrap();
     drop(db);
     assert!(matches!(RocksSessionStore::open(&unknown_path), Err(StoreError::Corrupt(_))));
 }
@@ -253,12 +253,20 @@ fn atomic_commit_recovery_wal_and_outbox_lifecycle() {
     let pending = store.pending_outbox([3; 32], 10).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].height, 0);
-    store.acknowledge_outbox([3; 32], pending[0].message.id).unwrap();
+    let id = pending[0].message.id;
+    assert!(matches!(store.acknowledge_outbox([4; 32], id), Err(StoreError::NotFound(_))));
+    assert!(matches!(store.acknowledge_outbox([3; 32], [9; 32]), Err(StoreError::NotFound(_))));
+    assert_eq!(store.pending_outbox([3; 32], 10).unwrap(), pending);
+    store.acknowledge_outbox([3; 32], id).unwrap();
+    store.acknowledge_outbox([3; 32], id).unwrap();
     assert!(store.pending_outbox([3; 32], 10).unwrap().is_empty());
 
     drop(chain);
     drop(store);
     let reopened = Arc::new(RocksSessionStore::open(directory.path()).unwrap());
+    reopened.acknowledge_outbox([3; 32], id).unwrap();
+    assert!(reopened.pending_outbox([3; 32], 10).unwrap().is_empty());
+    assert!(matches!(reopened.acknowledge_outbox([3; 32], [9; 32]), Err(StoreError::NotFound(_))));
     let (_, snapshot) = SessionChain::<TestExecutor, RocksSessionStore>::recovery_snapshot(&reopened, [3; 32]).unwrap();
     let recovered =
         SessionChain::recover([3; 32], &application_profile(), consensus, TestExecutor::from_snapshot(&snapshot), reopened).unwrap();

@@ -33,7 +33,7 @@ these verifiers. `BundleStore::load_block` does not invent source history from
 an import; source proof verification uses the explicit import port. Recovery and
 target application replay use the same resolution rule as live execution.
 
-The current format is v3 and current RocksDB schema is 16. Earlier formats are
+The current format is v3 and current RocksDB schema is 17. Earlier formats are
 rejected rather than imported/upgraded. Historical archives retain their original
 interpreter. The [remote reference](remote-handoff.md) verifies explicit source
 proofs and terminal-authorized scarce intake. Source retirement records contain
@@ -260,13 +260,13 @@ content-checked record; it does not scan all preceding blocks.
 
 ## Hot retention and durable archive pins
 
-RocksDB schema 16 supports explicit cold block references. A block is relocated
+RocksDB schema 17 supports explicit cold block references. A block is relocated
 only after the configured `ArchiveRecordSource` supplies bytes exactly equal to
 the hot encoding, with the pinned length and BLAKE3 digest. One synchronous WAL
 transaction replaces the hot block key with a 77-byte manifest/blob/length pin.
 It checks the current head and all relevant handoff/outbox keys for concurrent
 changes. It never advances the head or changes rewards, balances or commands.
-Schema 14 and earlier are rejected; there is no upgrade/import path.
+Earlier store schemas are rejected.
 
 `BundleArchives` registers already-audited `BundleStore` instances and supplies
 bounded, content-checked block reads. Open the live store with `open_archived` and
@@ -299,7 +299,7 @@ pinned. Wall-clock expiry does not discharge a hold or permit a refund.
 | Checkpoint height/hash index | Remains hot; resolves its selected record through the configured cold source |
 | Command receipts and anti-replay identities | Remain hot and permanent; log expiry never makes a command reusable |
 | Handoff terminal state and source authorization | Live obligations retain full records; reclaimed/retired payloads may be replaced by permanent hot lifecycle markers bound to the exact cold issuing block |
-| Pending outbox and evidence receipts | Remain hot; only the existing explicit delivery ACK removes its queue entry |
+| Pending outbox and evidence receipts | ACK removes the pending payload and retains the delivery marker and receipt chain |
 | Historical programs, profiles and package chunks | Retained with every referenced manifest and its dependency closure |
 | Authority ownership/key material | Separate authority store and deployment procedure; relocation copies none of it |
 
@@ -349,10 +349,10 @@ the marker and its cold dependencies without regenerating indexes.
 
 The retention result separates logical hot block bytes from the **net** handoff
 index bytes saved after replacing each payload with its marker. It does not claim
-immediate SST space reclamation. Permanent command/handoff identities still grow
-with lifetime activity, and archive roots remain pinned; compaction alone cannot
+immediate SST space reclamation. Permanent command, handoff and delivery identities grow
+with lifetime activity. Archive roots remain pinned. Compaction alone cannot
 establish a fixed total storage bound or authorize archive deletion. RocksDB schema
-16 is required, with no decoder or upgrade path for prior store schemas. MREC and
+17 is required, with no decoder or upgrade path for prior store schemas. MREC and
 block wire formats are unchanged.
 
 ### Bulk retention

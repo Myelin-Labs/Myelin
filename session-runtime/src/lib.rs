@@ -21,8 +21,8 @@ use myelin_consensus::{
 };
 use myelin_session::{
     ApplicationProfile, BlockRequest, EvidencePipelineDescriptor, EvidenceReceipt, EvidenceRecord, EvidenceStage, FinalityVerifier,
-    Hash32, OutboxMessage, PendingDelivery, PreparedBlock, SessionChain, SessionConfig, SessionError, SessionHead, SessionStore,
-    StoreError, TransitionExecutor, VerifiedFinality,
+    Hash32, OutboxCursor, OutboxMessage, PendingDelivery, PreparedBlock, SessionChain, SessionConfig, SessionError, SessionHead,
+    SessionStore, StoreError, TransitionExecutor, VerifiedFinality,
 };
 use myelin_session_network::{MessageClass, MessageType, NetworkBinding};
 use std::{
@@ -156,15 +156,61 @@ pub struct EvidenceAdvance {
     pub complete: bool,
 }
 
+/// One message-local evidence attempt that did not advance. Adapter failures
+/// and compare-and-swap races stay attached to their message so unrelated
+/// outbox work can continue; durable corruption and configuration errors still
+/// fail the whole batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceFailure {
+    pub session_id: Hash32,
+    pub message_id: Hash32,
+    pub topic: String,
+    pub error: EvidenceFailureKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EvidenceFailureKind {
+    #[error(transparent)]
+    Adapter(EvidenceAdapterError),
+    #[error("concurrent evidence update: {0}")]
+    Conflict(String),
+}
+
+/// Observable result of one bounded outbox scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "check individual evidence failures before reporting progress"]
+pub struct EvidenceBatch {
+    /// Includes unregistered topics. A scan with no advances can still have work left.
+    pub scanned: usize,
+    pub advances: Vec<EvidenceAdvance>,
+    pub failures: Vec<EvidenceFailure>,
+}
+
+struct RegisteredEvidenceAdapter {
+    descriptor: EvidencePipelineDescriptor,
+    adapter: Arc<dyn EvidenceAdapter>,
+}
+
+impl RegisteredEvidenceAdapter {
+    fn check_descriptor(&self) -> Result<(), EvidenceRuntimeError> {
+        if self.adapter.descriptor() != self.descriptor {
+            return Err(EvidenceRuntimeError::Registration("evidence adapter changed its registered pipeline descriptor".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Crash-resumable evidence worker over the session outbox.
 pub struct EvidenceRuntime<S: SessionStore> {
     store: Arc<S>,
-    adapters: HashMap<String, Arc<dyn EvidenceAdapter>>,
+    adapters: HashMap<String, RegisteredEvidenceAdapter>,
+    // Scheduling hints only. Restarting a pass never resets durable receipts.
+    cursors: std::sync::Mutex<HashMap<Hash32, OutboxCursor>>,
 }
 
 impl<S: SessionStore> EvidenceRuntime<S> {
     pub fn new(store: Arc<S>) -> Self {
-        Self { store, adapters: HashMap::new() }
+        Self { store, adapters: HashMap::new(), cursors: Default::default() }
     }
 
     pub fn register(&mut self, adapter: Arc<dyn EvidenceAdapter>) -> Result<(), EvidenceRuntimeError> {
@@ -176,21 +222,54 @@ impl<S: SessionStore> EvidenceRuntime<S> {
                 descriptor.topic
             )));
         }
-        self.adapters.insert(descriptor.topic.clone(), adapter);
+        self.adapters.insert(descriptor.topic.clone(), RegisteredEvidenceAdapter { descriptor, adapter });
         Ok(())
     }
 
     /// Advance at most one stage for each pending message whose topic has a
     /// registered evidence adapter. Unrelated outbox topics are left alone.
-    pub async fn advance_pending(&self, session_id: Hash32, limit: usize) -> Result<Vec<EvidenceAdvance>, EvidenceRuntimeError> {
-        let pending = self.store.pending_outbox(session_id, limit)?;
-        let mut advances = Vec::new();
-        for delivery in pending {
-            if self.adapters.contains_key(&delivery.message.topic) {
-                advances.push(self.advance_delivery(session_id, delivery).await?);
+    /// Adapter failures and CAS races are returned per message without blocking
+    /// other registered topics; configuration or durable-state errors fail the
+    /// scan.
+    pub async fn advance_pending(&self, session_id: Hash32, limit: usize) -> Result<EvidenceBatch, EvidenceRuntimeError> {
+        if limit == 0 {
+            return Ok(EvidenceBatch::default());
+        }
+        let cursor = self.cursors.lock().expect("cursor lock").get(&session_id).copied();
+        let mut page = self.store.pending_outbox_page(session_id, cursor, limit)?;
+        if page.deliveries.is_empty() && cursor.is_some() {
+            // Wrap only after an empty read. Never process a message twice in one call.
+            page = self.store.pending_outbox_page(session_id, None, limit)?;
+        }
+        let mut batch = EvidenceBatch { scanned: page.deliveries.len(), ..Default::default() };
+        for delivery in page.deliveries {
+            if !self.adapters.contains_key(&delivery.message.topic) {
+                continue;
+            }
+            let message_id = delivery.message.id;
+            let topic = delivery.message.topic.clone();
+            let error = match self.advance_delivery(session_id, delivery).await {
+                Ok(advance) => {
+                    batch.advances.push(advance);
+                    continue;
+                }
+                Err(EvidenceRuntimeError::Adapter(error)) => EvidenceFailureKind::Adapter(error),
+                Err(EvidenceRuntimeError::Store(StoreError::Conflict(reason))) => EvidenceFailureKind::Conflict(reason),
+                Err(error) => return Err(error),
+            };
+            batch.failures.push(EvidenceFailure { session_id, message_id, topic, error });
+        }
+        // A slower overlapping scan must not rewind another worker's progress.
+        // No lock crosses store I/O, adapter code or an await.
+        let mut cursors = self.cursors.lock().expect("cursor lock");
+        if cursors.get(&session_id).copied() == cursor {
+            if let Some(next) = page.next {
+                cursors.insert(session_id, next);
+            } else {
+                cursors.remove(&session_id);
             }
         }
-        Ok(advances)
+        Ok(batch)
     }
 
     pub async fn advance_delivery(
@@ -198,29 +277,18 @@ impl<S: SessionStore> EvidenceRuntime<S> {
         session_id: Hash32,
         delivery: PendingDelivery,
     ) -> Result<EvidenceAdvance, EvidenceRuntimeError> {
-        let adapter = self
+        let registered = self
             .adapters
             .get(&delivery.message.topic)
             .ok_or_else(|| EvidenceRuntimeError::Registration(format!("no evidence adapter for topic {}", delivery.message.topic)))?;
-        let descriptor = adapter.descriptor();
-        descriptor.validate()?;
-        if descriptor.topic != delivery.message.topic {
-            return Err(EvidenceRuntimeError::Registration("adapter descriptor changed its registered topic".to_owned()));
-        }
+        registered.check_descriptor()?;
+        let descriptor = &registered.descriptor;
+        let adapter = &registered.adapter;
         let current = self.store.load_evidence(session_id, delivery.message.id)?;
         if let Some(record) = &current {
-            record.validate_for(session_id, &delivery.message, &descriptor)?;
+            record.validate_for(session_id, &delivery.message, descriptor)?;
             if record.is_complete() {
-                self.store.acknowledge_outbox(session_id, delivery.message.id)?;
-                let last = record.latest_receipt().expect("complete record has a receipt");
-                return Ok(EvidenceAdvance {
-                    session_id,
-                    message_id: delivery.message.id,
-                    pipeline_commitment: descriptor.commitment(),
-                    accepted_stage: last.stage_name.clone(),
-                    revision: record.revision,
-                    complete: true,
-                });
+                return self.report_advance(record);
             }
         }
         let stage_index = current.as_ref().map_or(0, |record| record.receipts.len());
@@ -229,23 +297,49 @@ impl<S: SessionStore> EvidenceRuntime<S> {
             .get(stage_index)
             .ok_or_else(|| EvidenceRuntimeError::Registration("pipeline has no next stage".to_owned()))?;
         let previous = current.as_ref().and_then(EvidenceRecord::latest_receipt);
-        let evidence = adapter.collect_evidence(&delivery.message, stage, previous).await?;
-        adapter.verify_evidence(&delivery.message, stage, previous, &evidence)?;
+        // Configuration drift remains fatal even if the same call returns a
+        // transient error. Check it before classifying the adapter result.
+        let collected = adapter.collect_evidence(&delivery.message, stage, previous).await;
+        registered.check_descriptor()?;
+        let evidence = collected?;
+        let verified = adapter.verify_evidence(&delivery.message, stage, previous, &evidence);
+        registered.check_descriptor()?;
+        verified?;
         let previous_commitment = current
             .as_ref()
             .and_then(EvidenceRecord::latest_receipt)
             .map_or([0; 32], |receipt| receipt.commitment(descriptor.commitment(), delivery.message.commitment()));
-        let receipt = EvidenceReceipt::new(&descriptor, stage_index, previous_commitment, evidence)?;
-        let record = EvidenceRecord::append(current.as_ref(), session_id, &delivery.message, &descriptor, receipt)?;
-        self.store.compare_and_set_evidence(current.as_ref().map(|value| value.revision), &record)?;
+        // The descriptor and stage are pinned. A bad evidence size belongs
+        // to this adapter response, not to durable storage.
+        let receipt = EvidenceReceipt::new(descriptor, stage_index, previous_commitment, evidence)
+            .map_err(|err| EvidenceAdapterError::new(err.to_string()))?;
+        let record = EvidenceRecord::append(current.as_ref(), session_id, &delivery.message, descriptor, receipt)?;
+        match self.store.compare_and_set_evidence(current.as_ref().map(|value| value.revision), &record) {
+            Ok(()) => self.report_advance(&record),
+            Err(conflict @ StoreError::Conflict(_)) => {
+                // A competing worker may already have persisted and ACKed the
+                // terminal stage. Report only what is actually durable.
+                if let Some(winner) = self.store.load_evidence(session_id, delivery.message.id)? {
+                    winner.validate_for(session_id, &delivery.message, descriptor)?;
+                    if winner.is_complete() {
+                        return self.report_advance(&winner);
+                    }
+                }
+                Err(conflict.into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn report_advance(&self, record: &EvidenceRecord) -> Result<EvidenceAdvance, EvidenceRuntimeError> {
         if record.is_complete() {
-            self.store.acknowledge_outbox(session_id, delivery.message.id)?;
+            self.store.acknowledge_outbox(record.session_id, record.message_id)?;
         }
         Ok(EvidenceAdvance {
-            session_id,
-            message_id: delivery.message.id,
-            pipeline_commitment: descriptor.commitment(),
-            accepted_stage: stage.name.clone(),
+            session_id: record.session_id,
+            message_id: record.message_id,
+            pipeline_commitment: record.descriptor.commitment(),
+            accepted_stage: record.latest_receipt().expect("validated evidence record").stage_name.clone(),
             revision: record.revision,
             complete: record.is_complete(),
         })
@@ -752,16 +846,24 @@ mod tests {
         assert_eq!(consensus_message_type(&message), MessageType::new(MessageClass::Consensus, 3, 9));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum AdapterBehavior {
+        Valid,
+        Forge,
+        ChangeDuringCollection,
+        ChangeDuringVerification,
+    }
+
     struct TestEvidenceAdapter {
-        descriptor: EvidencePipelineDescriptor,
+        descriptor: Arc<Mutex<EvidencePipelineDescriptor>>,
         fail_collect: Arc<Mutex<bool>>,
-        forge_evidence: bool,
+        behavior: AdapterBehavior,
     }
 
     #[async_trait]
     impl EvidenceAdapter for TestEvidenceAdapter {
         fn descriptor(&self) -> EvidencePipelineDescriptor {
-            self.descriptor.clone()
+            self.descriptor.lock().unwrap().clone()
         }
 
         async fn collect_evidence(
@@ -770,10 +872,13 @@ mod tests {
             stage: &EvidenceStage,
             _previous: Option<&EvidenceReceipt>,
         ) -> Result<Vec<u8>, EvidenceAdapterError> {
+            if self.behavior == AdapterBehavior::ChangeDuringCollection {
+                self.descriptor.lock().unwrap().stages[0].verifier_commitment = [75; 32];
+            }
             if *self.fail_collect.lock().unwrap() {
                 return Err(EvidenceAdapterError::new("temporary node failure"));
             }
-            if self.forge_evidence {
+            if self.behavior == AdapterBehavior::Forge {
                 return Ok(vec![0xff]);
             }
             let mut evidence = stage.name.as_bytes().to_vec();
@@ -788,6 +893,9 @@ mod tests {
             _previous: Option<&EvidenceReceipt>,
             evidence: &[u8],
         ) -> Result<(), EvidenceAdapterError> {
+            if self.behavior == AdapterBehavior::ChangeDuringVerification {
+                self.descriptor.lock().unwrap().stages[0].verifier_commitment = [75; 32];
+            }
             let mut expected = stage.name.as_bytes().to_vec();
             expected.extend_from_slice(&message.id);
             if evidence != expected {
@@ -809,30 +917,37 @@ mod tests {
         store.pending.lock().unwrap().push(PendingDelivery { height: 4, message: message.clone() });
         let descriptor = EvidencePipelineDescriptor::data_availability("da/test", [[31; 32], [32; 32]]).unwrap();
         let transient = Arc::new(Mutex::new(true));
-        let adapter =
-            Arc::new(TestEvidenceAdapter { descriptor: descriptor.clone(), fail_collect: transient.clone(), forge_evidence: false });
+        let adapter = Arc::new(TestEvidenceAdapter {
+            descriptor: Arc::new(Mutex::new(descriptor.clone())),
+            fail_collect: transient.clone(),
+            behavior: AdapterBehavior::Valid,
+        });
         let mut runtime = EvidenceRuntime::new(Arc::clone(&store));
         runtime.register(adapter).unwrap();
-        assert!(runtime.advance_pending([7; 32], 10).await.is_err());
+        let failed = runtime.advance_pending([7; 32], 10).await.unwrap();
+        assert!(failed.advances.is_empty());
+        assert_eq!(failed.failures.len(), 1);
         assert!(store.load_evidence([7; 32], message.id).unwrap().is_none());
 
         *transient.lock().unwrap() = false;
         let first = runtime.advance_pending([7; 32], 10).await.unwrap();
-        assert_eq!(first[0].accepted_stage, "payload-committed");
-        assert!(!first[0].complete);
+        assert_eq!(first.advances[0].accepted_stage, "payload-committed");
+        assert!(!first.advances[0].complete);
+        assert!(first.failures.is_empty());
         assert_eq!(store.load_evidence([7; 32], message.id).unwrap().unwrap().revision, 0);
 
         let mut resumed = EvidenceRuntime::new(Arc::clone(&store));
         resumed
             .register(Arc::new(TestEvidenceAdapter {
-                descriptor: descriptor.clone(),
+                descriptor: Arc::new(Mutex::new(descriptor.clone())),
                 fail_collect: Arc::new(Mutex::new(false)),
-                forge_evidence: false,
+                behavior: AdapterBehavior::Valid,
             }))
             .unwrap();
         let second = resumed.advance_pending([7; 32], 10).await.unwrap();
-        assert_eq!(second[0].accepted_stage, "availability-verified");
-        assert!(second[0].complete);
+        assert_eq!(second.advances[0].accepted_stage, "availability-verified");
+        assert!(second.advances[0].complete);
+        assert!(second.failures.is_empty());
         assert!(store.pending.lock().unwrap().is_empty());
         let record = store.load_evidence([7; 32], message.id).unwrap().unwrap();
         assert_eq!(record.receipts.len(), 2);
@@ -849,13 +964,100 @@ mod tests {
         let mut forged_runtime = EvidenceRuntime::new(Arc::clone(&store));
         forged_runtime
             .register(Arc::new(TestEvidenceAdapter {
-                descriptor: forged_descriptor,
+                descriptor: Arc::new(Mutex::new(forged_descriptor)),
                 fail_collect: Arc::new(Mutex::new(false)),
-                forge_evidence: true,
+                behavior: AdapterBehavior::Forge,
             }))
             .unwrap();
-        assert!(forged_runtime.advance_pending([7; 32], 10).await.is_err());
+        let forged = forged_runtime.advance_pending([7; 32], 10).await.unwrap();
+        assert!(forged.advances.is_empty());
+        assert_eq!(forged.failures.len(), 1);
         assert!(store.load_evidence([7; 32], forged_message.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn evidence_runtime_rejects_descriptor_substitution_after_registration() {
+        let store = Arc::new(MinimalStore::default());
+        let message = OutboxMessage {
+            id: [61; 32],
+            consensus_module_commitment: [62; 32],
+            topic: "settlement/test".to_owned(),
+            payload: b"intent".to_vec(),
+        };
+        store.pending.lock().unwrap().push(PendingDelivery { height: 6, message: message.clone() });
+        let descriptor = EvidencePipelineDescriptor::settlement("settlement/test", [[71; 32], [72; 32], [73; 32], [74; 32]]).unwrap();
+        for behavior in [AdapterBehavior::Valid, AdapterBehavior::ChangeDuringCollection, AdapterBehavior::ChangeDuringVerification] {
+            let mutable_descriptor = Arc::new(Mutex::new(descriptor.clone()));
+            let adapter = Arc::new(TestEvidenceAdapter {
+                descriptor: Arc::clone(&mutable_descriptor),
+                fail_collect: Arc::new(Mutex::new(behavior == AdapterBehavior::ChangeDuringCollection)),
+                behavior,
+            });
+            let mut runtime = EvidenceRuntime::new(Arc::clone(&store));
+            runtime.register(adapter).unwrap();
+            if behavior == AdapterBehavior::Valid {
+                mutable_descriptor.lock().unwrap().stages[0].verifier_commitment = [75; 32];
+            }
+            let result = runtime.advance_pending([7; 32], 10).await;
+            assert!(matches!(result, Err(EvidenceRuntimeError::Registration(message)) if message.contains("changed")));
+            assert!(store.load_evidence([7; 32], message.id).unwrap().is_none());
+            assert_eq!(store.pending.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_scan_reaches_the_second_topic_and_retries_the_first() {
+        for (limit, register_first) in [(1, false), (1, true), (2, true)] {
+            let session = [7; 32];
+            let store = Arc::new(MinimalStore::default());
+            let mut runtime = EvidenceRuntime::new(store.clone());
+            let offline = Arc::new(Mutex::new(true));
+            for (n, topic) in [(1, "da/first"), (2, "da/second")] {
+                let message =
+                    OutboxMessage { id: [n; 32], consensus_module_commitment: [82; 32], topic: topic.into(), payload: vec![n] };
+                store.pending.lock().unwrap().push(PendingDelivery { height: 7, message });
+                if n == 2 || register_first {
+                    runtime
+                        .register(Arc::new(TestEvidenceAdapter {
+                            descriptor: Arc::new(Mutex::new(
+                                EvidencePipelineDescriptor::data_availability(topic, [[91; 32], [92; 32]]).unwrap(),
+                            )),
+                            fail_collect: if n == 1 { offline.clone() } else { Arc::new(Mutex::new(false)) },
+                            behavior: AdapterBehavior::Valid,
+                        }))
+                        .unwrap();
+                }
+            }
+            for stage in 0..2 {
+                let first = runtime.advance_pending(session, limit).await.unwrap();
+                assert_eq!(first.scanned, limit);
+                assert_eq!(first.failures.len(), usize::from(register_first));
+                if register_first {
+                    assert_eq!(first.failures[0].message_id, [1; 32]);
+                    assert!(matches!(first.failures[0].error, EvidenceFailureKind::Adapter(_)));
+                }
+                let batch = if limit == 1 {
+                    assert!(first.advances.is_empty());
+                    assert_eq!(runtime.advance_pending(session, 0).await.unwrap(), EvidenceBatch::default());
+                    runtime.advance_pending(session, limit).await.unwrap()
+                } else {
+                    first
+                };
+                assert_eq!(batch.advances.len(), 1);
+                assert_eq!(batch.advances[0].message_id, [2; 32]);
+                assert_eq!(batch.advances[0].revision, stage);
+                assert_eq!(batch.advances[0].complete, stage == 1);
+                assert!(store.load_evidence(session, [1; 32]).unwrap().is_none());
+            }
+            assert!(store.load_evidence(session, [2; 32]).unwrap().unwrap().is_complete());
+            assert_eq!(store.pending.lock().unwrap().len(), 1);
+            if register_first {
+                *offline.lock().unwrap() = false;
+                let retry = runtime.advance_pending(session, limit).await.unwrap();
+                assert_eq!(retry.advances[0].message_id, [1; 32]);
+                assert!(!retry.advances[0].complete);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1102,17 +1304,32 @@ mod tests {
             Ok(())
         }
 
-        fn pending_outbox(&self, _session_id: Hash32, limit: usize) -> std::result::Result<Vec<PendingDelivery>, StoreError> {
-            Ok(self.pending.lock().unwrap().iter().take(limit).cloned().collect())
+        fn pending_outbox_page(
+            &self,
+            _: Hash32,
+            cursor: Option<OutboxCursor>,
+            limit: usize,
+        ) -> Result<myelin_session::OutboxPage, StoreError> {
+            let pending = self.pending.lock().unwrap();
+            let through_height = cursor.map_or_else(|| pending.last().map_or(0, |d| d.height), |c| c.through_height);
+            let deliveries: Vec<_> = pending
+                .iter()
+                .filter(|d| d.height <= through_height && cursor.is_none_or(|c| (d.height, d.message.id) > c.after))
+                .take(limit)
+                .cloned()
+                .collect();
+            let next = deliveries
+                .last()
+                .filter(|_| deliveries.len() == limit)
+                .map(|last| OutboxCursor { after: (last.height, last.message.id), through_height });
+            Ok(myelin_session::OutboxPage { deliveries, next })
         }
 
         fn acknowledge_outbox(&self, _session_id: Hash32, message_id: Hash32) -> std::result::Result<(), StoreError> {
             let mut pending = self.pending.lock().unwrap();
-            let index = pending
-                .iter()
-                .position(|delivery| delivery.message.id == message_id)
-                .ok_or_else(|| StoreError::NotFound("outbox message".to_owned()))?;
-            pending.remove(index);
+            if let Some(index) = pending.iter().position(|delivery| delivery.message.id == message_id) {
+                pending.remove(index);
+            }
             Ok(())
         }
 

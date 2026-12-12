@@ -237,32 +237,28 @@ fn handoff_failed_finality_and_duplicate_intake_leave_every_effect_uncommitted()
 #[test]
 fn handoff_commit_rechecks_evidence_after_prepare() {
     let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::open(directory.path());
-    fixture.publish_stages(&fixture.pipeline, 2);
+    let fixture = Fixture::open(directory.path());
+    let original = fixture.publish_stages(&fixture.pipeline, 2);
     let prepared = fixture.target.prepare_block(request(0, 20, vec![fixture.ids.gated])).unwrap();
     let signed = proof(&fixture, &prepared);
 
-    // Simulate replacement by an evidence writer between prepare and commit.
-    // A well-formed longer record still belongs to the wrong pipeline.
+    // The CAS no longer allows replacement. Use the same canonical history
+    // with independently collected evidence to exercise the commit-time check.
+    let other_directory = tempfile::tempdir().unwrap();
+    let mut other = Fixture::open(other_directory.path());
+    assert_eq!(fixture.target.head(), other.target.head());
+    assert_eq!(fixture.ids.gated, other.ids.gated);
     let mut changed = fixture.pipeline.clone();
     changed.pipeline_name = "replacement-pipeline".to_owned();
     changed.stages.push(EvidenceStage { name: "extra-stage".to_owned(), verifier_commitment: [95; 32] });
-    let mut replacement: Option<EvidenceRecord> = None;
-    for index in 0..3 {
-        let previous = replacement
-            .as_ref()
-            .and_then(EvidenceRecord::latest_receipt)
-            .map_or([0; 32], |receipt| receipt.commitment(changed.commitment(), fixture.evidence_message.commitment()));
-        let receipt = EvidenceReceipt::new(&changed, index, previous, vec![1]).unwrap();
-        replacement =
-            Some(EvidenceRecord::append(replacement.as_ref(), [3; 32], &fixture.evidence_message, &changed, receipt).unwrap());
-    }
-    fixture.store.compare_and_set_evidence(Some(1), &replacement.unwrap()).unwrap();
+    let replacement = other.publish_stages(&changed, 3);
+    assert!(matches!(fixture.store.compare_and_set_evidence(Some(1), &replacement), Err(StoreError::Corrupt(_))));
+    assert_eq!(fixture.store.load_evidence([3; 32], original.message_id).unwrap(), Some(original));
     assert!(matches!(
-        fixture.target.commit_finalised(prepared, signed),
+        other.target.commit_finalised(prepared, signed),
         Err(SessionError::Store(StoreError::Conflict(ref reason))) if reason == "required handoff evidence stage has not been reached"
     ));
-    fixture.assert_uncommitted(&fixture.target, fixture.ids.gated);
+    other.assert_uncommitted(&other.target, other.ids.gated);
 }
 
 #[test]

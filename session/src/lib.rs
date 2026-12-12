@@ -836,6 +836,21 @@ pub struct PendingDelivery {
     pub message: OutboxMessage,
 }
 
+/// Exclusive position in one finite pass over a session's undelivered effects.
+/// New blocks join the next pass, so a busy producer cannot postpone retries forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxCursor {
+    pub after: (u64, Hash32),
+    pub through_height: u64,
+}
+
+/// At most one page of a scan. A full page may have an empty continuation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutboxPage {
+    pub deliveries: Vec<PendingDelivery>,
+    pub next: Option<OutboxCursor>,
+}
+
 /// Store-level failure categories used for safe retry decisions.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
@@ -899,9 +914,21 @@ pub trait SessionStore: Send + Sync + 'static {
     /// Atomically replace the expected WAL revision.
     fn compare_and_set_consensus_wal(&self, expected_revision: Option<u64>, wal: &ConsensusWal)
         -> std::result::Result<(), StoreError>;
-    /// Return undelivered effects in deterministic height/id order.
-    fn pending_outbox(&self, session_id: Hash32, limit: usize) -> std::result::Result<Vec<PendingDelivery>, StoreError>;
-    /// Acknowledge one idempotently delivered effect.
+    /// Read from the front of the queue in deterministic height/id order.
+    fn pending_outbox(&self, session_id: Hash32, limit: usize) -> std::result::Result<Vec<PendingDelivery>, StoreError> {
+        Ok(self.pending_outbox_page(session_id, None, limit)?.deliveries)
+    }
+    /// Seek past the cursor without rescanning the prefix. Limit bounds all
+    /// topics together, including messages with no local handler. Start a new
+    /// pass with None. Each pass stops at the height captured by its first page.
+    fn pending_outbox_page(
+        &self,
+        session_id: Hash32,
+        cursor: Option<OutboxCursor>,
+        limit: usize,
+    ) -> std::result::Result<OutboxPage, StoreError>;
+    /// Acknowledge a known effect idempotently. Unknown identities must fail.
+    /// An effect with a receipt chain must reach its terminal stage first.
     fn acknowledge_outbox(&self, session_id: Hash32, message_id: Hash32) -> std::result::Result<(), StoreError>;
     /// Load the durable, locally verified receipt chain for one outbox item.
     fn load_evidence(&self, session_id: Hash32, message_id: Hash32) -> std::result::Result<Option<EvidenceRecord>, StoreError> {
@@ -2569,8 +2596,8 @@ mod tests {
             Ok(())
         }
 
-        fn pending_outbox(&self, _session_id: Hash32, _limit: usize) -> std::result::Result<Vec<PendingDelivery>, StoreError> {
-            Ok(Vec::new())
+        fn pending_outbox_page(&self, _: Hash32, _: Option<OutboxCursor>, _: usize) -> std::result::Result<OutboxPage, StoreError> {
+            Ok(OutboxPage::default())
         }
 
         fn acknowledge_outbox(&self, _session_id: Hash32, _message_id: Hash32) -> std::result::Result<(), StoreError> {

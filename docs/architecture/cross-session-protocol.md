@@ -254,7 +254,7 @@ Names below define protocol categories; the current APIs expose some as
 
 ## Current storage format
 
-Only MREC envelope 14, session block 6 and RocksDB schema 16 are accepted.
+Only MREC envelope 14, session block 6 and RocksDB schema 17 are accepted.
 Every config binds resource limits and an explicit protocol-effects policy.
 Every block records its original snapshot byte count, and every successor carries
 its typed transition receipt. Historical record/store decoders and schema-marker

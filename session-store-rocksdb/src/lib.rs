@@ -6,6 +6,7 @@
 mod archive;
 mod capture;
 mod handoff_storage;
+mod outbox;
 mod remote;
 pub use archive::{ArchiveRecordSource, ArchiveReference, ArchivedBlock, OffloadOutcome, RetentionHold, RetentionWindow};
 pub use capture::{SnapshotHead, SnapshotInventory, SnapshotLimits};
@@ -24,7 +25,7 @@ use rocksdb::{
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 const SCHEMA_KEY: &[u8] = b"\0myelin-session-store-schema";
-const SCHEMA_VERSION: &[u8] = b"16";
+const SCHEMA_VERSION: &[u8] = b"17";
 const KEY_GENESIS: u8 = b'g';
 const KEY_HEAD: u8 = b'h';
 const KEY_BLOCK: u8 = b'b';
@@ -583,7 +584,8 @@ impl SessionStore for RocksSessionStore {
                 return Err(StoreError::Conflict("duplicate outbox message id".to_owned()));
             }
             transaction.put(&message_key, message.encode().map_err(corrupt)?).map_err(backend)?;
-            transaction.put(&index_key, &message_key).map_err(backend)?;
+            let index = outbox::Index { height: record.block.number, acknowledged: false };
+            transaction.put(&index_key, index.encode(&index_key)).map_err(backend)?;
         }
 
         let wal_key = session_key(KEY_WAL, session_id);
@@ -660,48 +662,17 @@ impl SessionStore for RocksSessionStore {
         transaction.commit().map_err(commit_error)
     }
 
-    fn pending_outbox(&self, session_id: Hash32, limit: usize) -> Result<Vec<PendingDelivery>, StoreError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let genesis = self.load_genesis(session_id)?;
-        let prefix = session_key(KEY_OUTBOX, session_id);
-        let expected_key_len = prefix.len() + 8 + 32;
-        let mut pending = Vec::with_capacity(limit.min(1024));
-        for item in self.db.iterator(IteratorMode::From(&prefix, Direction::Forward)) {
-            let (key, value) = item.map_err(backend)?;
-            if !key.starts_with(&prefix) || pending.len() == limit {
-                break;
-            }
-            if key.len() != expected_key_len {
-                return Err(StoreError::Corrupt("malformed outbox key".to_owned()));
-            }
-            let height = u64::from_be_bytes(key[prefix.len()..prefix.len() + 8].try_into().expect("checked length"));
-            let message = OutboxMessage::decode(&value).map_err(corrupt)?;
-            if key[prefix.len() + 8..] != message.id {
-                return Err(StoreError::Corrupt("outbox key/message id mismatch".to_owned()));
-            }
-            if message.consensus_module_commitment != genesis.config.consensus_module_commitment {
-                return Err(StoreError::Corrupt("outbox consensus module does not match session genesis".to_owned()));
-            }
-            pending.push(PendingDelivery { height, message });
-        }
-        Ok(pending)
+    fn pending_outbox_page(
+        &self,
+        session_id: Hash32,
+        cursor: Option<myelin_session::OutboxCursor>,
+        limit: usize,
+    ) -> Result<myelin_session::OutboxPage, StoreError> {
+        self.outbox_page(session_id, cursor, limit)
     }
 
     fn acknowledge_outbox(&self, session_id: Hash32, message_id: Hash32) -> Result<(), StoreError> {
-        let index_key = outbox_index_key(session_id, message_id);
-        let transaction = self.sync_transaction();
-        let message_key = transaction
-            .get_for_update(&index_key, true)
-            .map_err(backend)?
-            .ok_or_else(|| StoreError::NotFound("outbox message".to_owned()))?;
-        if !message_key.starts_with(&session_key(KEY_OUTBOX, session_id)) {
-            return Err(StoreError::Corrupt("outbox index points outside its session".to_owned()));
-        }
-        transaction.delete(&message_key).map_err(backend)?;
-        transaction.delete(&index_key).map_err(backend)?;
-        transaction.commit().map_err(commit_error)
+        self.ack(session_id, message_id)
     }
 
     fn load_evidence(&self, session_id: Hash32, message_id: Hash32) -> Result<Option<EvidenceRecord>, StoreError> {
@@ -719,37 +690,7 @@ impl SessionStore for RocksSessionStore {
     }
 
     fn compare_and_set_evidence(&self, expected_revision: Option<u64>, record: &EvidenceRecord) -> Result<(), StoreError> {
-        let evidence_key = evidence_key(record.session_id, record.message_id);
-        let index_key = outbox_index_key(record.session_id, record.message_id);
-        let transaction = self.sync_transaction();
-        let message_key = transaction
-            .get_for_update(&index_key, false)
-            .map_err(backend)?
-            .ok_or_else(|| StoreError::NotFound("outbox message for evidence".to_owned()))?;
-        if !message_key.starts_with(&session_key(KEY_OUTBOX, record.session_id)) {
-            return Err(StoreError::Corrupt("outbox index points outside its session".to_owned()));
-        }
-        let message_bytes = transaction
-            .get_for_update(&message_key, false)
-            .map_err(backend)?
-            .ok_or_else(|| StoreError::NotFound("outbox message for evidence".to_owned()))?;
-        let message = OutboxMessage::decode(&message_bytes).map_err(corrupt)?;
-        record.validate_for(record.session_id, &message, &record.descriptor).map_err(corrupt)?;
-
-        let current = transaction.get_for_update(&evidence_key, true).map_err(backend)?;
-        let current_revision =
-            current.as_deref().map(EvidenceRecord::decode).transpose().map_err(corrupt)?.map(|value| value.revision);
-        if current_revision != expected_revision {
-            return Err(StoreError::Conflict("evidence revision changed".to_owned()));
-        }
-        let required_revision = expected_revision
-            .map_or(Some(0), |revision| revision.checked_add(1))
-            .ok_or_else(|| StoreError::Conflict("evidence revision overflow".to_owned()))?;
-        if record.revision != required_revision {
-            return Err(StoreError::Conflict(format!("next evidence revision must be {required_revision}")));
-        }
-        transaction.put(&evidence_key, record.encode().map_err(corrupt)?).map_err(backend)?;
-        transaction.commit().map_err(commit_error)
+        self.append_evidence(expected_revision, record)
     }
 
     fn load_handoff(&self, handoff_id: Hash32) -> Result<Option<StoredHandoff>, StoreError> {

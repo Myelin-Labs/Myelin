@@ -22,7 +22,7 @@ the profile cannot pass. No previous report is imported as a current pass.
 | `core` (default) | core |
 | `ckb` | core, ckb-devnet |
 | `games` | core, teeworlds, browser, bundle-container, bundle-build |
-| `full` | all seven lanes |
+| `full` | all six lanes |
 
 `--lane` may be repeated to select individual required lanes without rerunning
 core. It cannot be combined with `--profile`. Profiles specify executed scope,

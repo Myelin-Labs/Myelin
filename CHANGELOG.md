@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Session evidence and storage
+
+- Added bounded, rotating outbox scans. `advance_pending` reports individual
+  adapter failures and revision conflicts alongside successful advances.
+- Pinned evidence descriptors at registration. Enforced single-stage append
+  against the durable receipt prefix and idempotent ACK after terminal races.
+- RocksDB schema 17 keeps a checksummed delivery index after acknowledgement.
+  Current formats are MREC 14, block 6, journal 2 and bundle 3. Use a fresh
+  store and keep old data with its original verification executable.
+- Added durable command recovery, writer fencing, aggregate resource limits,
+  authorized succession, shared-store transfers and isolated archive replay.
+  Range replay starts at genesis unless given an independently trusted anchor.
+
+### Independent services and CKB
+
+- Added proof-backed remote handoffs and terminal authorization across
+  independent stores, with explicit trust in configured authorities.
+- Added the strict CKB microgame court and independent recovery drill on
+  an isolated devnet with test assets. Public deployment remains separate.
+- Decoupled the optional CellScript integration from the host workspace.
+  The [contract artifact](docs/architecture/contract-artifacts.md) binds the
+  compiled program to the CKB execution profile and its deployment dependencies.
+
 ### Documentation
 
 - Updated project positioning to the production CKB-aligned session runtime across the README, documentation, and website.

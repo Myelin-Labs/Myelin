@@ -131,19 +131,18 @@ On restart, Myelin:
 5. compares the restored executor root with the durable head;
 6. reopens the writer only after every check succeeds.
 
-Ordinary recovery does not re-execute the full transaction history. A bounded
-range replay selects the newest retained checkpoint before the requested start,
-reexecutes warm-up and requested frames, rechecks finality and frame linkage,
-and returns a `RangeReplayReceipt`. If the required checkpoint was pruned, the
-request falls back to an earlier retained checkpoint or genesis; it never
-pretends that a later snapshot proves an earlier range.
+Ordinary recovery audits the history and restores the latest checkpoint.
+Range replay reexecutes from genesis unless the caller supplies an independently
+trusted `ReplayAnchor` before the requested range. Missing or changed anchor
+material fails the request. Warm-up and requested frames both consume the
+replay budget. The `RangeReplayReceipt` reports only the requested range.
 
-Evidence outbox topics use a committed stage descriptor. The worker collects
-one stage, locally verifies its exact evidence, then appends it with a revision
-CAS. A skipped stage, wrong previous receipt, changed verifier identity, or
-forged payload is rejected. The outbox is acknowledged only after the terminal
-stage; a crash after the terminal CAS resumes by acknowledging the complete
-record rather than inventing another receipt.
+The evidence worker pins the complete topic descriptor at registration and
+advances each message by one locally verified stage per call. A bounded scan
+continues past failed and unregistered topics. It reports adapter failures
+and revision conflicts by message ID. The worker persists the terminal receipt
+before acknowledging delivery. After a crash it can finish the ACK without
+repeating a stage. See [evidence delivery](../architecture/session-safety.md#evidence-delivery).
 
 Application journals have their own recovery protocol. The
 [Veloren research fork](../integrations/veloren-research-fork.md), for example,

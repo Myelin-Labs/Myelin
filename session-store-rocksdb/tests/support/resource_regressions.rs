@@ -1,5 +1,8 @@
 //! Aggregate budgets are tested against real durable state, including requests
 //! with zero CellTx values. Every failure must preserve all atomic side effects.
+#[path = "outbox_regressions.rs"]
+mod outbox;
+
 use super::*;
 use myelin_session::{
     CommandIdentity, CommandStatus, CommitResourceLimits, FinalisedBlockRecord, PausedRecovery, RecoveryAudit, RecoveryBudget,

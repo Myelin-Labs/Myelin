@@ -245,7 +245,7 @@ impl RocksSessionStore {
         }
         for message in &record.outbox {
             check(RECORD_RESERVATION)?;
-            if transaction.get_for_update(outbox_index_key(session, message.id), false).map_err(backend)?.is_some() {
+            if outbox::pending(&transaction, session, height, message.id)? {
                 return Ok(OffloadOutcome::Held(RetentionHold::PendingDelivery));
             }
         }
