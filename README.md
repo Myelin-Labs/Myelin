@@ -94,7 +94,13 @@ profile, journal, query, receipt and crash-recovery contracts while keeping game
 rules outside the session core. Their capability manifests distinguish native
 host replay from CKB-VM, settlement and tick-tape support.
 
-### Session safety in 0.31.0
+### Session safety
+
+In [Myelin 0.32.0](docs/releases/myelin-0.32.0.md), evidence workers rotate
+through a bounded queue. A failed provider leaves its message pending while
+other topics can advance. Acknowledgements survive restarts and concurrent
+delivery. **Use a fresh directory for RocksDB schema 17** and retain previous
+stores with their original verification executables.
 
 Applications can require stable command identities in the genesis profile.
 Command receipts are committed atomically with blocks and recoverable through
@@ -299,7 +305,7 @@ artifact format using the existing upstream `ckb` profile.
 | Public-testnet deployment | Partial: standard/multisig locks only; verifier/court/DA pending |
 | Validator participation | Closed validator or authority set bound at session genesis |
 
-The deployment roadmap covers public-testnet verifier/court deployment, full court adjudication and economics, independent DA provider/auditor integrations, broader differential/fuzz/soak coverage, safe multi-parent overlays, and operator key procedures. The [archived public-testnet evidence](evidence/ckb-testnet/2026-07-29-multisig/README.md) covers standard and canonical multisig lock paths. Network-specific court, DA, and custody guarantees require their own deployment evidence. The DA certificate model is documented in [the DA design](docs/MYELIN_DA_DESIGN.md). See the [0.31.0 release record](docs/releases/myelin-0.31.0.md) for changes and compatibility requirements.
+The deployment roadmap covers public-testnet verifier/court deployment, full court adjudication and economics, independent DA provider/auditor integrations, broader differential/fuzz/soak coverage, safe multi-parent overlays, and operator key procedures. The [archived public-testnet evidence](evidence/ckb-testnet/2026-07-29-multisig/README.md) covers standard and canonical multisig lock paths. Network-specific court, DA, and custody guarantees require their own deployment evidence. The DA certificate model is documented in [the DA design](docs/MYELIN_DA_DESIGN.md). See the [0.32.0 release record](docs/releases/myelin-0.32.0.md) for changes and compatibility requirements.
 
 ## Validation
 
@@ -348,7 +354,7 @@ Reports bind the exact working tree, commands, logs and artifacts. See
 | How does the compiler boundary work? | [Contract artifacts](docs/architecture/contract-artifacts.md) |
 | How do I use every CLI command? | [CLI reference](docs/operations/cli.md) |
 | What does the merge-readiness gate run? | [Production gate](docs/operations/production-gate.md) |
-| What changed in v0.31.0? | [Release record](docs/releases/myelin-0.31.0.md) |
+| What changed in v0.32.0? | [Release record](docs/releases/myelin-0.32.0.md) |
 
 ## License
 

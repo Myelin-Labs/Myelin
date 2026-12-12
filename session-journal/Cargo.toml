@@ -1,6 +1,6 @@
 [package]
 name = "myelin-session-journal"
-version = "0.31.0"
+version = "0.32.0"
 edition = "2021"
 license = "MIT"
 description = "Durable original-command journal and conservative commit reconciliation for Myelin"

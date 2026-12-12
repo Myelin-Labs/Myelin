@@ -204,6 +204,7 @@ nav:
       - Diagram gallery: reference/architecture-diagrams.md
   - Releases & positioning:
       - releases/index.md
+      - Myelin 0.32.0: releases/myelin-0.32.0.md
       - Introducing Myelin (Nervos Talk draft): releases/nervos-talk-introducing-myelin.md
       - From bounded sessions to continuous operation: releases/nervos-talk-pluggable-session-chain.md
 

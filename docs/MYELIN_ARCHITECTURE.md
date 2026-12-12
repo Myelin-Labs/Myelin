@@ -10,7 +10,7 @@ It is not a CKB full node, a source-chain fork, a permissionless consensus syste
 
 `myelin-session` advances a durable session head only after deterministic execution and verification through its session-owned `FinalityVerifier` port. Session genesis commits the complete `ApplicationProfile` (program, input schema, state codec, time/entropy policies, VM capabilities, resource envelope, court procedure, and handoff policy), the consensus kind, canonical validator/quorum configuration, compiled-in module descriptor, and WAL schema. Startup supplies the expected local application profile and fails if it differs from genesis. Each block commits its session id and an `ExecutionFrame`: contiguous input and logical-time ranges, input root, pre/post state roots, ordered raw txids, cycles, transaction bytes, and input bytes.
 
-Version 0.31 also binds `command_identity_required` in the application profile.
+The application profile also binds `command_identity_required`.
 Command-aware frames commit ordered IDs and payload digests. The session rejects
 previously committed IDs, RocksDB indexes receipts atomically with the block,
 and recovery checks that index against the audited history. `command_status`

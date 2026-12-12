@@ -1,10 +1,9 @@
 # Session safety integration contracts
 
-Myelin 0.31.0 adds three reusable boundaries for continuous applications:
-construction snapshots, durable command reconciliation, and per-batch operational
-admission. These complement existing strict execution, finality verification and
-atomic head CAS. They do not implement a DEX or make session claims enforceable
-against arbitrary CKB custody scripts.
+Continuous applications use construction snapshots, durable command
+reconciliation and per-batch operational admission. These complement strict
+execution, finality verification and atomic head CAS. Applications remain
+responsible for trading rules and enforcement by their CKB custody scripts.
 
 ## Construct against one exact head
 

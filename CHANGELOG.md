@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.32.0 — 2026-12-12
+
+See the [release record](docs/releases/myelin-0.32.0.md) for validation and
+the changes required in evidence workers, stores and adapters.
+
 ### Session evidence and storage
 
 - Added bounded, rotating outbox scans. `advance_pending` reports individual

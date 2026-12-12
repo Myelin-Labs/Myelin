@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "myelin-cellscript-adapter"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "blake3",
  "hex",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "myelin-ckb-adapter"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "blake3",
  "hex",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "myelin-core-utils"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "faster-hex",
  "hex",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "myelin-exec"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "blake2b_simd",
  "blake3",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "myelin-hashes"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "blake3",
  "cc",

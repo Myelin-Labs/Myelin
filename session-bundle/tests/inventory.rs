@@ -81,7 +81,7 @@ fn fixture() -> (BundleManifest, BTreeMap<BlobId, Vec<u8>>) {
     (
         BundleManifest {
             format: FORMAT.into(),
-            myelin_version: "0.31.0".into(),
+            myelin_version: env!("CARGO_PKG_VERSION").into(),
             record_versions: vec![myelin_session::RECORD_FORMAT_VERSION],
             roots: vec![session.session_id],
             blobs,
